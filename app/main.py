@@ -20,8 +20,10 @@ from app.models import (
     OpenResponse,
     OutlineItem,
 )
+from app.providers.brave import search_brave
+from app.providers.seed import search_seed
+from app.providers.tavily import search_tavily
 from app.slicer import (
-    clean_text,
     parse_freshness_days,
     parse_iso_date,
     slice_html,
@@ -32,7 +34,6 @@ from app.store import (
     save_page_and_slices,
 )
 
-BRAVE_API_KEY = os.getenv("BRAVE_API_KEY", "").strip()
 USER_AGENT = "AgentSearchEngine/0.1 (+https://hacktheflame.local)"
 
 STOPWORDS = {
@@ -53,38 +54,6 @@ HIGH_TRUST_DOMAINS = (
     "datatracker.ietf.org",
     "w3.org",
 )
-
-# Fallback corpus so /find works immediately without any API key
-SEED_CORPUS: list[dict[str, Any]] = [
-    {
-        "url": "https://docs.stripe.com/webhooks",
-        "title": "Receive Stripe events in your webhook endpoint",
-        "snippet": "Webhook delivery, retries, exponential backoff, signatures, and event handling.",
-        "date": "2026-11-12",
-        "role": "docs",
-    },
-    {
-        "url": "https://fastapi.tiangolo.com/tutorial/first-steps/",
-        "title": "FastAPI First Steps",
-        "snippet": "Official tutorial for creating endpoints, path operations, and OpenAPI docs in FastAPI.",
-        "date": "2026-10-01",
-        "role": "docs",
-    },
-    {
-        "url": "https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/429",
-        "title": "429 Too Many Requests - HTTP | MDN",
-        "snippet": "HTTP 429 response status code, rate limiting, and Retry-After header usage.",
-        "date": "2026-08-20",
-        "role": "api_reference",
-    },
-    {
-        "url": "https://docs.python.org/3/library/sqlite3.html",
-        "title": "sqlite3 — DB-API 2.0 interface for SQLite databases",
-        "snippet": "Official Python standard library reference for SQLite connections, queries, and transactions.",
-        "date": "2026-09-15",
-        "role": "api_reference",
-    },
-]
 
 app = FastAPI(
     title="Agent Search Engine",
@@ -189,7 +158,7 @@ def score_slice(query: str, heading_path: str, search_text: str) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Fetcher & Search Provider
+# Fetcher
 # ---------------------------------------------------------------------------
 
 async def fetch_and_cache(norm_url: str, freshness: str = "any") -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -245,51 +214,20 @@ async def fetch_and_cache(norm_url: str, freshness: str = "any") -> tuple[dict[s
     return page, slices
 
 
-async def search_brave(query: str, limit: int) -> list[dict[str, Any]]:
-    params = {"q": query, "count": max(limit * 2, 10)}
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        resp = await client.get(
-            "https://api.search.brave.com/res/v1/web/search",
-            params=params,
-            headers={
-                "Accept": "application/json",
-                "X-Subscription-Token": BRAVE_API_KEY,
-            },
-        )
-        if resp.status_code >= 400:
-            raise HTTPException(status_code=502, detail=f"Brave Search error: HTTP {resp.status_code}")
-        data = resp.json()
-
-    items: list[dict[str, Any]] = []
-    for r in data.get("web", {}).get("results", []):
-        url = r.get("url")
-        if not url:
-            continue
-        title = clean_text(r.get("title") or url)
-        snippet = clean_text(r.get("description") or "")
-        raw_date = r.get("page_age") or r.get("age")
-        dt = parse_iso_date(str(raw_date)) if raw_date else None
-        items.append({
-            "url": url,
-            "title": title,
-            "snippet": snippet,
-            "date": dt.date().isoformat() if dt else None,
-            "role": infer_role(url, title, snippet),
-        })
-    return items
-
-
 # ---------------------------------------------------------------------------
 # The 3 Benchmark Endpoints: /find, /inspect, /open
 # ---------------------------------------------------------------------------
 
 @app.post("/find", response_model=FindResponse)
 async def find(req: FindRequest) -> FindResponse:
-    if BRAVE_API_KEY:
-        candidates = await search_brave(req.query, req.limit)
+    if os.getenv("TAVILY_API_KEY", "").strip():
+        candidates = await search_tavily(req.query, req.limit, role_classifier=infer_role)
+        source = "tavily"
+    elif os.getenv("BRAVE_API_KEY", "").strip():
+        candidates = await search_brave(req.query, req.limit, role_classifier=infer_role)
         source = "brave"
     else:
-        candidates = SEED_CORPUS
+        candidates = search_seed(req.query, req.limit)
         source = "seed_corpus"
 
     ranked: list[FindResult] = []
