@@ -1,0 +1,117 @@
+[
+  {
+    "id": "stripe-webhook-retries",
+    "query": "webhook retries exponential backoff",
+    "role": "docs",
+    "freshness": "1y",
+    "expect_url_contains": "docs.stripe.com/webhooks",
+    "expect_slice_query": "retries",
+    "expect_slice_contains": [
+      "exponential backoff",
+      "three days"
+    ],
+    "expect_warnings_include": [
+      "undated"
+    ],
+    "min_token_savings_pct": 80,
+    "notes": "Verifies /find ranks Stripe docs first, /inspect flags undated honestly, and /open returns the Automatic retries slice."
+  },
+  {
+    "id": "stripe-webhook-signatures",
+    "query": "stripe webhook signatures verify",
+    "role": "docs",
+    "freshness": "1y",
+    "expect_url_contains": "docs.stripe.com/webhooks",
+    "expect_slice_query": "verify signatures",
+    "expect_slice_contains": [
+      "signature"
+    ],
+    "expect_warnings_include": [],
+    "min_token_savings_pct": 80,
+    "notes": "Checks section precision inside a long multi-section documentation page."
+  },
+  {
+    "id": "fastapi-first-steps",
+    "query": "fastapi create first endpoint path operation",
+    "role": "docs",
+    "freshness": "1y",
+    "expect_url_contains": "fastapi.tiangolo.com/tutorial/first-steps/",
+    "expect_slice_query": "first steps",
+    "expect_slice_contains": [
+      "FastAPI"
+    ],
+    "expect_warnings_include": [],
+    "min_token_savings_pct": 50,
+    "notes": "Verifies /find matches docs role and /inspect surfaces the right tutorial section."
+  },
+  {
+    "id": "mdn-http-429",
+    "query": "HTTP 429 rate limiting Retry-After header",
+    "role": "api_reference",
+    "freshness": "1y",
+    "expect_url_contains": "developer.mozilla.org/en-US/docs/Web/HTTP/Status/429",
+    "expect_slice_query": "Retry-After",
+    "expect_slice_contains": [
+      "Retry-After"
+    ],
+    "expect_warnings_include": [],
+    "min_token_savings_pct": 30,
+    "notes": "Tests api_reference role ranking and specific header lookup."
+  },
+  {
+    "id": "python-sqlite3-connect",
+    "query": "python sqlite3 connection transactions",
+    "role": "api_reference",
+    "freshness": "1y",
+    "expect_url_contains": "docs.python.org/3/library/sqlite3.html",
+    "expect_slice_query": "sqlite3.connect",
+    "expect_slice_contains": [
+      "connect"
+    ],
+    "expect_warnings_include": [],
+    "min_token_savings_pct": 85,
+    "notes": "Very large stdlib reference page; strong benchmark for token savings."
+  },
+  {
+    "id": "python-sqlite3-transactions",
+    "query": "sqlite3 commit rollback transaction",
+    "role": "api_reference",
+    "freshness": "any",
+    "expect_url_contains": "docs.python.org/3/library/sqlite3.html",
+    "expect_slice_query": "transaction commit rollback",
+    "expect_slice_contains": [
+      "commit"
+    ],
+    "expect_warnings_include": [],
+    "min_token_savings_pct": 85,
+    "notes": "Verifies slice scoring finds a specific subsection deep inside a long API doc."
+  },
+  {
+    "id": "role-filter-docs-vs-api",
+    "query": "webhook retries",
+    "role": "api_reference",
+    "freshness": "any",
+    "expect_url_contains": "docs.stripe.com/webhooks",
+    "expect_slice_query": "retries",
+    "expect_slice_contains": [
+      "retry"
+    ],
+    "expect_warnings_include": [],
+    "min_token_savings_pct": 80,
+    "notes": "Checks graceful fallback when requested role does not exactly match the best candidate."
+  },
+  {
+    "id": "freshness-strict-7d",
+    "query": "sqlite3 database interface",
+    "role": "api_reference",
+    "freshness": "7d",
+    "expect_url_contains": "docs.python.org/3/library/sqlite3.html",
+    "expect_slice_query": "sqlite3",
+    "expect_slice_contains": [
+      "SQLite"
+    ],
+    "expect_warnings_include": [],
+    "min_token_savings_pct": 80,
+    "notes": "Exercises strict freshness decay scoring in /find (7-day window)."
+  }
+]
