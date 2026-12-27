@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -11,6 +13,54 @@ from app.slicer import clean_text, parse_iso_date
 
 BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
 BRAVE_API_KEY = os.getenv("BRAVE_API_KEY", "").strip()
+
+_RELATIVE_AGE_RE = re.compile(
+    r"^\s*(?:about\s+|an?\s+)?(\d+)?\s*(minute|hour|day|week|month|year)s?\s+ago\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parse_brave_date(raw: str | None) -> str | None:
+    """Parse Brave ``page_age`` (ISO) or ``age`` (relative / short date) strings."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+
+    dt = parse_iso_date(text)
+    if dt:
+        return dt.date().isoformat()
+
+    today = datetime.now(timezone.utc).date()
+    lower = text.lower()
+    if lower in ("today", "just now"):
+        return today.isoformat()
+    if lower == "yesterday":
+        return (today - timedelta(days=1)).isoformat()
+
+    match = _RELATIVE_AGE_RE.match(lower)
+    if match:
+        amount = int(match.group(1) or 1)
+        unit = match.group(2)
+        if unit in ("minute", "hour"):
+            return today.isoformat()
+        if unit == "day":
+            return (today - timedelta(days=amount)).isoformat()
+        if unit == "week":
+            return (today - timedelta(weeks=amount)).isoformat()
+        if unit == "month":
+            return (today - timedelta(days=amount * 30)).isoformat()
+        if unit == "year":
+            return (today - timedelta(days=amount * 365)).isoformat()
+
+    for fmt in ("%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+
+    return None
 
 
 async def search_brave(
@@ -57,13 +107,13 @@ async def search_brave(
         title = clean_text(r.get("title") or url)
         snippet = clean_text(r.get("description") or "")
         raw_date = r.get("page_age") or r.get("age")
-        dt = parse_iso_date(str(raw_date)) if raw_date else None
+        date_str = _parse_brave_date(str(raw_date)) if raw_date else None
         role = role_classifier(url, title, snippet) if role_classifier else None
         items.append({
             "url": url,
             "title": title,
             "snippet": snippet,
-            "date": dt.date().isoformat() if dt else None,
+            "date": date_str,
             "role": role,
         })
     return items

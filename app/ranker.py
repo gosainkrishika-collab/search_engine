@@ -1,0 +1,194 @@
+"""Role, freshness, and trust ranker matching ``app/main.py`` contracts.
+
+Designed as a drop-in replacement for the inline ranking helpers in
+``app/main.py`` (``tokenize``, ``infer_role``, ``score_candidate``,
+``score_slice``), plus ``rank_candidates`` for deduplicated ``/find`` ranking.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlparse
+
+from app.models import FindResult
+from app.slicer import parse_freshness_days, parse_iso_date
+from app.store import normalize_url
+
+STOPWORDS = {
+    "the", "a", "an", "and", "or", "for", "of", "to", "in", "on", "with",
+    "by", "is", "are", "was", "were", "be", "as", "at", "from", "that", "this",
+    "how", "what", "when", "where", "which", "who", "why", "do", "does",
+}
+
+HIGH_TRUST_DOMAINS = (
+    "docs.stripe.com",
+    "docs.python.org",
+    "developer.mozilla.org",
+    "fastapi.tiangolo.com",
+    "docs.github.com",
+    "platform.openai.com",
+    "ai.google.dev",
+    "docs.anthropic.com",
+    "datatracker.ietf.org",
+    "w3.org",
+)
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase alphanumeric/underscore tokenizer with stopword filtering."""
+    return [
+        t for t in re.findall(r"[a-z0-9_]+", (text or "").lower())
+        if len(t) > 1 and t not in STOPWORDS
+    ]
+
+
+def infer_role(url: str, title: str, snippet: str) -> str:
+    """Infer a page role from URL, title, and snippet cues."""
+    hay = f"{url} {title} {snippet}".lower()
+    if any(k in hay for k in ("changelog", "release-notes", "/releases")):
+        return "changelog"
+    if any(k in hay for k in ("/pricing", "pricing plan", "billing tiers")):
+        return "pricing"
+    if any(k in hay for k in ("/reference", "/api/", "api reference", "rfc", "ietf.org")):
+        return "api_reference"
+    if any(k in hay for k in ("/docs", "docs.", "documentation", "developer.")):
+        return "docs"
+    if any(k in hay for k in ("/blog", "medium.com", "dev.to")):
+        return "blog"
+    return "general"
+
+
+def score_candidate(
+    query: str,
+    wanted_role: str,
+    freshness: str,
+    url: str,
+    title: str,
+    snippet: str,
+    date_str: str | None,
+    role: str,
+) -> tuple[float, str]:
+    """Compute ``(trust_score, why_it_fits)`` for a ``/find`` candidate."""
+    q_tokens = set(tokenize(query))
+    text_tokens = set(tokenize(f"{title} {snippet} {url}"))
+    matched = sorted(q_tokens & text_tokens)
+    lexical = (len(matched) / len(q_tokens)) if q_tokens else 0.5
+
+    host = urlparse(url).netloc.lower()
+    authority = (
+        0.25
+        if any(host == d or host.endswith(f".{d}") for d in HIGH_TRUST_DOMAINS)
+        else 0.08
+    )
+    if host.endswith((".gov", ".edu")):
+        authority = max(authority, 0.22)
+
+    role_norm = wanted_role.strip().lower()
+    role_bonus = 0.0
+    role_note = f"role={role}"
+    if role_norm not in ("", "any"):
+        if role == role_norm:
+            role_bonus = 0.15
+            role_note = f"matches role '{role_norm}'"
+        else:
+            role_bonus = -0.10
+            role_note = f"role is '{role}' (requested '{role_norm}')"
+
+    max_days = parse_freshness_days(freshness)
+    fresh_bonus = 0.0
+    date_note = "undated"
+    dt = parse_iso_date(date_str)
+    if dt:
+        age_days = max(0, (datetime.now(timezone.utc) - dt).days)
+        date_note = f"updated {date_str}"
+        if max_days is not None:
+            fresh_bonus = 0.12 if age_days <= max_days else -0.15
+        elif age_days <= 180:
+            fresh_bonus = 0.08
+    elif max_days is not None:
+        fresh_bonus = -0.05
+
+    https_bonus = 0.05 if url.startswith("https://") else -0.05
+    trust = round(
+        min(
+            1.0,
+            max(0.0, 0.35 * lexical + authority + role_bonus + fresh_bonus + https_bonus + 0.20),
+        ),
+        2,
+    )
+
+    match_note = (
+        f"matches {', '.join(matched[:4])}" if matched else "semantic/fallback candidate"
+    )
+    why = f"{role_note}; {match_note}; {date_note}."
+    return trust, why
+
+
+def score_slice(query: str, heading_path: str, search_text: str) -> float:
+    """Score a cached slice for ``/inspect`` outline ordering."""
+    q_tokens = tokenize(query)
+    if not q_tokens:
+        return 0.0
+    q_set = set(q_tokens)
+    h_tokens = set(tokenize(heading_path))
+    b_tokens = tokenize(search_text)
+    if not b_tokens and not h_tokens:
+        return 0.0
+    b_set = set(b_tokens)
+    heading_hit = len(q_set & h_tokens) / len(q_set)
+    body_hit = len(q_set & b_set) / len(q_set)
+    tf_boost = min(1.0, sum(b_tokens.count(t) for t in q_set) / max(1, len(q_set) * 3))
+    return round(min(1.0, 0.50 * heading_hit + 0.35 * body_hit + 0.15 * tf_boost), 3)
+
+
+def rank_candidates(
+    candidates: Sequence[dict[str, Any]],
+    query: str,
+    wanted_role: str = "any",
+    freshness: str = "any",
+    limit: int = 5,
+) -> list[FindResult]:
+    """Deduplicate, score, and sort provider candidates into ``FindResult`` models."""
+    best_by_url: dict[str, FindResult] = {}
+
+    for c in candidates:
+        raw_url = str(c.get("url") or "").strip()
+        if not raw_url:
+            continue
+        try:
+            dedup_key = normalize_url(raw_url)
+        except Exception:
+            dedup_key = raw_url
+
+        title = str(c.get("title") or raw_url)
+        snippet = str(c.get("snippet") or "")
+        date_str = c.get("date")
+        role = c.get("role") or infer_role(raw_url, title, snippet)
+
+        trust, why = score_candidate(
+            query=query,
+            wanted_role=wanted_role,
+            freshness=freshness,
+            url=raw_url,
+            title=title,
+            snippet=snippet,
+            date_str=date_str,
+            role=role,
+        )
+        result = FindResult(
+            url=raw_url,
+            title=title,
+            date=date_str,
+            role=role,
+            trust_score=trust,
+            why_it_fits=why,
+        )
+        prev = best_by_url.get(dedup_key)
+        if prev is None or result.trust_score > prev.trust_score:
+            best_by_url[dedup_key] = result
+
+    ranked = sorted(best_by_url.values(), key=lambda r: r.trust_score, reverse=True)
+    return ranked[: max(1, limit)]
