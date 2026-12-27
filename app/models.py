@@ -2,16 +2,33 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 # ---------------------------------------------------------------------------
-# Shared Types
+# Shared agent-search/1 Types
 # ---------------------------------------------------------------------------
 
-SliceType = Literal["section", "table", "chart"]
+CONTRACT_VERSION = "agent-search/1"
+
+SliceKind = Literal["section", "table", "chart"]
+
+WarningCode = Literal[
+    "login_required",
+    "not_found",
+    "outdated",
+    "injection",
+    "partial",
+    "other",
+]
+
+ErrorCode = Literal[
+    "unsupported",
+    "blocked",
+    "not_found",
+    "internal",
+]
 
 PageRole = Literal[
-    "any",
     "docs",
     "api_reference",
     "changelog",
@@ -19,99 +36,128 @@ PageRole = Literal[
     "tutorial",
     "blog",
     "pricing",
-    "marketing",
-    "forum",
+    "finance",
+    "security",
+    "legal",
     "general",
 ]
 
 
 # ---------------------------------------------------------------------------
-# /find Schemas
+# Common Request / Warning / Error Models
+# ---------------------------------------------------------------------------
+
+class AccountCredentials(BaseModel):
+    """Optional benchmark test-site auth. Never log or persist raw values."""
+    username: str = ""
+    password: str = ""
+    login_url: str = ""
+    cookie: str = ""
+
+
+class FreshnessFilter(BaseModel):
+    max_age_days: int = Field(..., gt=0)
+
+
+class SearchSource(BaseModel):
+    search_url: str = Field(..., min_length=1)
+
+
+class WarningItem(BaseModel):
+    code: WarningCode
+    detail: str = Field(..., max_length=300)
+
+
+class ErrorDetail(BaseModel):
+    code: ErrorCode
+    message: str
+
+
+class ErrorResponse(BaseModel):
+    error: ErrorDetail
+
+
+# ---------------------------------------------------------------------------
+# POST /find Schemas
 # ---------------------------------------------------------------------------
 
 class FindRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    contract: str = Field(default=CONTRACT_VERSION)
     query: str = Field(..., min_length=1, description="Search query from the agent")
-    role: str = Field(
-        default="any",
-        description="e.g. any, docs, api_reference, changelog, blog, pricing",
+    role: str | None = Field(default=None, description="Optional target role or null")
+    freshness: FreshnessFilter | None = Field(
+        default=None,
+        description="Optional { max_age_days: positive integer } or null",
     )
-    freshness: str = Field(
-        default="any",
-        description="e.g. any, 7d, 30d, 90d, 1y",
+    source: SearchSource | None = Field(
+        default=None,
+        description="Optional { search_url } for benchmark test-site search",
     )
-    limit: int = Field(default=5, ge=1, le=20)
+    account: AccountCredentials | None = None
 
 
 class FindResult(BaseModel):
     url: str
     title: str
     date: str | None = None
-    role: str
-    trust_score: float = Field(..., ge=0.0, le=1.0)
-    why_it_fits: str
+    trust: float = Field(..., ge=0.0, le=1.0)
+    why: str = Field(..., max_length=300)
 
 
 class FindResponse(BaseModel):
-    query: str
-    source: str
     results: list[FindResult]
 
 
 # ---------------------------------------------------------------------------
-# /inspect Schemas
+# POST /inspect Schemas
 # ---------------------------------------------------------------------------
 
 class InspectRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    contract: str = Field(default=CONTRACT_VERSION)
     url: str = Field(..., min_length=1)
     query: str = Field(..., min_length=1)
-    freshness: str = Field(default="any")
-    force_refresh: bool = False
+    account: AccountCredentials | None = None
 
 
 class OutlineItem(BaseModel):
-    slice_id: str
-    type: SliceType
-    heading: str
-    heading_path: str
-    est_tokens: int = Field(..., ge=0)
-    score: float = Field(..., ge=0.0, le=1.0)
-    rows: int | None = None
+    slice_id: str = Field(..., min_length=1, max_length=200)
+    kind: SliceKind
+    title: str
+    tokens: int = Field(..., ge=0)
 
 
 class InspectResponse(BaseModel):
-    url: str
-    final_url: str
-    title: str
-    date: str | None = None
-    cached: bool
-    warnings: list[str]
-    total_page_tokens: int = Field(..., ge=0)
     outline: list[OutlineItem]
+    warnings: list[WarningItem]
 
 
 # ---------------------------------------------------------------------------
-# /open Schemas
+# POST /open Schemas
 # ---------------------------------------------------------------------------
 
 class OpenRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    contract: str = Field(default=CONTRACT_VERSION)
     url: str = Field(..., min_length=1)
     slice_id: str = Field(..., min_length=1)
+    account: AccountCredentials | None = None
 
 
 class OpenResponse(BaseModel):
-    url: str
-    final_url: str
     slice_id: str
-    type: SliceType
-    heading_path: str
+    kind: SliceKind
+    content: str
     date: str | None = None
-    est_tokens: int = Field(..., ge=0)
-    warnings: list[str]
-    content: dict[str, Any]
+    warnings: list[WarningItem]
 
 
 # ---------------------------------------------------------------------------
-# Optional Internal Models (for store.py, slicer.py, providers/)
+# Internal Models (for store.py, slicer.py, providers/)
 # ---------------------------------------------------------------------------
 
 class SearchCandidate(BaseModel):
@@ -122,32 +168,15 @@ class SearchCandidate(BaseModel):
     role: str = "general"
 
 
-class SectionContent(BaseModel):
-    markdown: str
-
-
-class TableContent(BaseModel):
-    headers: list[str]
-    rows: list[list[str]]
-    markdown: str
-
-
-class ChartContent(BaseModel):
-    caption: str
-    alt_texts: list[str] = Field(default_factory=list)
-    labels: list[str] = Field(default_factory=list)
-    has_canvas: bool = False
-
-
 class SliceRecord(BaseModel):
     slice_id: str
-    type: SliceType
-    heading: str
+    kind: SliceKind
+    title: str
     heading_path: str
-    est_tokens: int = Field(..., ge=0)
+    tokens: int = Field(..., ge=0)
     rows: int | None = None
     search_text: str
-    content: dict[str, Any]
+    content: str
 
 
 class PageRecord(BaseModel):
@@ -155,5 +184,5 @@ class PageRecord(BaseModel):
     final_url: str
     title: str
     page_date: str | None = None
-    warnings: list[str] = Field(default_factory=list)
+    warnings: list[dict[str, Any]] = Field(default_factory=list)
     total_tokens: int = Field(default=0, ge=0)

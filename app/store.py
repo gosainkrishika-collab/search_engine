@@ -8,8 +8,6 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from fastapi import HTTPException
-
 from app.models import SliceRecord
 
 DB_PATH = os.getenv("SEARCH_CACHE_DB", "search_cache.db")
@@ -72,13 +70,13 @@ init_db()
 
 
 # ---------------------------------------------------------------------------
-# URL Helpers
+# URL & Cache Key Helpers
 # ---------------------------------------------------------------------------
 
 def normalize_url(url: str) -> str:
     parsed = urlparse(url.strip())
-    if parsed.scheme not in ("http", "https"):
-        raise HTTPException(status_code=400, detail="Only http/https URLs are supported.")
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Only valid http/https URLs are supported.")
     query_pairs = [
         (k, v)
         for k, v in parse_qsl(parsed.query, keep_blank_values=True)
@@ -94,26 +92,78 @@ def normalize_url(url: str) -> str:
     ))
 
 
+def cache_key(url: str, cache_scope: str = "") -> str:
+    raw = f"{normalize_url(url)}|{cache_scope}" if cache_scope else normalize_url(url)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
 def hash_url(url: str) -> str:
-    return hashlib.sha256(normalize_url(url).encode("utf-8")).hexdigest()[:24]
+    return cache_key(url)
 
 
 # ---------------------------------------------------------------------------
-# Row Conversion Helpers
+# Row Conversion Helpers (compatible with legacy cached rows too)
 # ---------------------------------------------------------------------------
+
+def _normalize_warnings_loaded(raw_list: Any) -> list[dict[str, str]]:
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, str]] = []
+    valid = {"login_required", "not_found", "outdated", "injection", "partial", "other"}
+    for item in raw_list:
+        if isinstance(item, dict) and "code" in item and "detail" in item:
+            code = str(item["code"])
+            out.append({
+                "code": code if code in valid else "other",
+                "detail": str(item["detail"])[:300],
+            })
+        elif isinstance(item, str):
+            code = {
+                "paywall_or_login": "login_required",
+                "stale": "outdated",
+                "deprecated": "outdated",
+                "js_shell": "partial",
+                "image_only_chart": "partial",
+            }.get(item, "other")
+            out.append({"code": code, "detail": item[:300]})
+    return out
+
+
+def _normalize_content_loaded(raw_content: Any) -> str:
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, dict):
+        if isinstance(raw_content.get("markdown"), str):
+            return raw_content["markdown"]
+        if isinstance(raw_content.get("caption"), str):
+            parts = [f"Chart/Figure: {raw_content['caption']}"]
+            if raw_content.get("alt_texts"):
+                parts.append("Alt text: " + "; ".join(str(x) for x in raw_content["alt_texts"]))
+            if raw_content.get("labels"):
+                parts.append("Labels: " + ", ".join(str(x) for x in raw_content["labels"]))
+            return "\n".join(parts)
+        return json.dumps(raw_content, ensure_ascii=False)
+    return str(raw_content)
+
 
 def _row_to_page(row: sqlite3.Row) -> dict[str, Any]:
     page = dict(row)
-    page["warnings"] = json.loads(page.pop("warnings_json"))
+    page["warnings"] = _normalize_warnings_loaded(json.loads(page.pop("warnings_json")))
     return page
 
 
 def _row_to_slice(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
-    d["type"] = d.pop("slice_type")
-    d["rows"] = d.pop("row_count")
-    d["content"] = json.loads(d.pop("content_json"))
-    return d
+    return {
+        "slice_id": d["slice_id"],
+        "kind": d["slice_type"],
+        "title": d["heading"],
+        "heading_path": d["heading_path"],
+        "tokens": d["est_tokens"],
+        "rows": d["row_count"],
+        "search_text": d["search_text"],
+        "content": _normalize_content_loaded(json.loads(d["content_json"])),
+    }
 
 
 def _slice_to_dict(s: dict[str, Any] | SliceRecord) -> dict[str, Any]:
@@ -131,17 +181,18 @@ def save_page_and_slices(
     final_url: str,
     title: str,
     page_date: str | None,
-    warnings: list[str],
+    warnings: list[dict[str, str]],
     total_tokens: int,
     content_hash: str,
     slices: list[dict[str, Any]] | list[SliceRecord],
+    cache_scope: str = "",
 ) -> None:
-    url_h = hash_url(norm_url)
+    key = cache_key(norm_url, cache_scope)
     now_ts = datetime.now(timezone.utc).timestamp()
     slice_dicts = [_slice_to_dict(s) for s in slices]
 
     with _connect() as conn:
-        conn.execute("DELETE FROM slices WHERE url_hash = ?", (url_h,))
+        conn.execute("DELETE FROM slices WHERE url_hash = ?", (key,))
         conn.execute(
             """
             INSERT OR REPLACE INTO pages
@@ -149,7 +200,7 @@ def save_page_and_slices(
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                url_h,
+                key,
                 norm_url,
                 final_url,
                 title,
@@ -168,49 +219,55 @@ def save_page_and_slices(
             """,
             [
                 (
-                    url_h,
+                    key,
                     s["slice_id"],
-                    s["type"],
-                    s["heading"],
+                    s.get("kind") or s.get("type", "section"),
+                    s.get("title") or s.get("heading", ""),
                     s["heading_path"],
-                    s["est_tokens"],
+                    int(s.get("tokens", s.get("est_tokens", 0))),
                     s.get("rows"),
                     s["search_text"],
-                    json.dumps(s["content"]),
+                    json.dumps(s["content"], ensure_ascii=False),
                 )
                 for s in slice_dicts
             ],
         )
 
 
-def load_cached_page(norm_url: str) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
-    url_h = hash_url(norm_url)
+def load_cached_page(
+    norm_url: str,
+    cache_scope: str = "",
+) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:
+    key = cache_key(norm_url, cache_scope)
     now_ts = datetime.now(timezone.utc).timestamp()
 
     with _connect() as conn:
-        page_row = conn.execute("SELECT * FROM pages WHERE url_hash = ?", (url_h,)).fetchone()
+        page_row = conn.execute("SELECT * FROM pages WHERE url_hash = ?", (key,)).fetchone()
         if not page_row or (now_ts - page_row["fetched_at"]) > CACHE_TTL_SECONDS:
             return None
         slice_rows = conn.execute(
             "SELECT * FROM slices WHERE url_hash = ? ORDER BY rowid ASC",
-            (url_h,),
+            (key,),
         ).fetchall()
 
     return _row_to_page(page_row), [_row_to_slice(r) for r in slice_rows]
 
 
-def load_single_slice(norm_url: str, slice_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Fast 1-row lookup for /open when you don't want to load every slice."""
-    url_h = hash_url(norm_url)
+def load_single_slice(
+    norm_url: str,
+    slice_id: str,
+    cache_scope: str = "",
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    key = cache_key(norm_url, cache_scope)
     now_ts = datetime.now(timezone.utc).timestamp()
 
     with _connect() as conn:
-        page_row = conn.execute("SELECT * FROM pages WHERE url_hash = ?", (url_h,)).fetchone()
+        page_row = conn.execute("SELECT * FROM pages WHERE url_hash = ?", (key,)).fetchone()
         if not page_row or (now_ts - page_row["fetched_at"]) > CACHE_TTL_SECONDS:
             return None
         slice_row = conn.execute(
             "SELECT * FROM slices WHERE url_hash = ? AND slice_id = ?",
-            (url_h, slice_id.strip()),
+            (key, slice_id.strip()),
         ).fetchone()
 
     if not slice_row:
@@ -218,7 +275,7 @@ def load_single_slice(norm_url: str, slice_id: str) -> tuple[dict[str, Any], dic
     return _row_to_page(page_row), _row_to_slice(slice_row)
 
 
-def delete_cached_page(norm_url: str) -> None:
-    url_h = hash_url(norm_url)
+def delete_cached_page(norm_url: str, cache_scope: str = "") -> None:
+    key = cache_key(norm_url, cache_scope)
     with _connect() as conn:
-        conn.execute("DELETE FROM pages WHERE url_hash = ?", (url_h,))
+        conn.execute("DELETE FROM pages WHERE url_hash = ?", (key,))
